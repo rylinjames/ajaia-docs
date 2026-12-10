@@ -4,7 +4,7 @@
 
 - **Live app:** https://web-production-3e853f97.up.railway.app
 - **Source:** https://github.com/rylinjames/ajaia-docs (also zipped in the Drive folder)
-- **Walkthrough video:** see `VIDEO_URL.txt` in the Drive folder
+- **Walkthrough video (3:55):** https://drive.google.com/file/d/1EhPn7rT7n_FaeeAV7CFZ8YPBbUdQrYWD/view (mirror: https://web-production-3e853f97.up.railway.app/walkthrough.mp4)
 
 ## Test accounts
 
@@ -25,6 +25,7 @@ Sign-in is mocked: click a user on the sign-in screen, and use **Switch user** i
 | This list | `SUBMISSION.md` |
 | Live URL | `LIVE_URL.txt` |
 | Walkthrough video URL | `VIDEO_URL.txt`, plus `walkthrough.mp4` in the Drive folder |
+| Walkthrough/E2E script | `scripts/walkthrough/record.cjs` (Playwright; produced the video) |
 | Automated tests | `server/__tests__/api.test.js` (`npm test`, 12 tests), CI in `.github/workflows/test.yml` |
 | Resume | `Romir_Jain_FullStack.pdf` (Drive folder only) |
 
