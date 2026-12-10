@@ -24,6 +24,11 @@ function App() {
   const [user, setUser] = useState(undefined)
   const [path, setPath] = useState(location.pathname)
   const [error, setError] = useState('')
+  useEffect(() => {
+    if (!error) return
+    const timer = setTimeout(() => setError(''), 6000)
+    return () => clearTimeout(timer)
+  }, [error])
   const flush = useRef(null)
   const currentPath = useRef(path)
   currentPath.current = path
