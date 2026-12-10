@@ -4,6 +4,16 @@ import { api } from './api.js'
 import './style.css'
 
 const DocumentPage = lazy(() => import('./document.jsx'))
+const relativeTime = new Intl.RelativeTimeFormat('en', { numeric: 'always' })
+
+function editedTime(timestamp) {
+  const date = new Date(timestamp.replace(' ', 'T') + 'Z')
+  const minutes = Math.max(0, Math.floor((Date.now() - date.getTime()) / 60_000))
+  if (minutes === 0) return 'Edited just now'
+  for (const [unit, size] of [['year', 525600], ['month', 43200], ['day', 1440], ['hour', 60], ['minute', 1]]) {
+    if (minutes >= size) return 'Edited ' + relativeTime.format(-Math.floor(minutes / size), unit)
+  }
+}
 
 const identities = [
   { email: 'alice@ajaia.test', name: 'Alice Owner' },
@@ -148,11 +158,15 @@ function Dashboard({ navigate, setError }) {
       <section key={key}>
         <h2>{label}</h2>
         <ul className="doc-list panel" data-testid={key + '-list'}>
-          {!docs ? <li className="empty">Loading documents…</li> : !docs[key].length ? <li className="empty">No documents yet.</li> :
+          {!docs ? <li className="empty">Loading documents…</li> : !docs[key].length ?
+            <li className="empty">{key === 'owned' ? 'No documents yet' : 'Nothing shared with you yet'}</li> :
             docs[key].map(doc => <li key={doc.id} className="doc-row">
               <a href={'/doc/' + doc.id} onClick={event => { event.preventDefault(); navigate('/doc/' + doc.id) }}>
                 <span className="file-icon" aria-hidden="true">▤</span>
-                <span><strong>{doc.title}</strong>{key === 'shared' && <small>{doc.owner_name}</small>}</span>
+                <span>
+                  <strong>{doc.title}</strong>
+                  <small>{key === 'shared' && doc.owner_name + ' · '}{editedTime(doc.updated_at)}</small>
+                </span>
               </a>
               {key === 'shared' ? <span className="badge">{doc.role}</span> :
                 <button aria-label={'Delete ' + doc.title} onClick={() => remove(doc)}>Delete</button>}

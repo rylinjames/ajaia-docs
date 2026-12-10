@@ -113,6 +113,11 @@ function DocumentEditor({ doc, user, navigate, setError, flush }) {
   const committedTitle = useRef(doc.title)
   const [shareOpen, setShareOpen] = useState(false)
   const [shares, setShares] = useState(doc.shares || [])
+  const [exportOpen, setExportOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const operation = useRef(false)
+  const path = '/docs/' + doc.id
   const editable = doc.role !== 'viewer'
   const { status, enqueue, save } = useAutosave(doc.id, setError)
   const editor = useEditor({
@@ -135,9 +140,61 @@ function DocumentEditor({ doc, user, navigate, setError, flush }) {
     }
   }
 
+  async function afterSave(action, reportError = setError) {
+    if (!editor || operation.current) return
+    operation.current = true
+    setBusy(true)
+    editor.setEditable(false, false)
+    try {
+      if (editable) {
+        commitTitle()
+        if (!await save()) throw new Error('Save the document before continuing.')
+      }
+      await action()
+    } catch (err) {
+      reportError(err.message)
+    } finally {
+      operation.current = false
+      editor.setEditable(editable, false)
+      setBusy(false)
+    }
+  }
+
+  function download(format) {
+    setExportOpen(false)
+    afterSave(() => {
+      const link = document.createElement('a')
+      link.href = '/api' + path + '/export?format=' + format
+      link.download = ''
+      link.click()
+    })
+  }
+
+  function applyDocument(updated) {
+    committedTitle.current = updated.title
+    setTitle(updated.title)
+    editor.commands.setContent(updated.content_html, { emitUpdate: false })
+  }
+
+  function importFile(event) {
+    const file = event.target.files[0]
+    event.target.value = ''
+    if (!file) return
+    const form = new FormData()
+    form.append('file', file)
+    afterSave(async () => applyDocument(await api(path + '/import', 'POST', form)))
+  }
+
+  useEffect(() => {
+    const previous = document.title
+    document.title = title.trim() || committedTitle.current
+    return () => { document.title = previous }
+  }, [title])
+
   useEffect(() => {
     if (!editable) return
     async function saveNow() {
+      if (operation.current) return false
       commitTitle()
       return save()
     }
@@ -155,29 +212,117 @@ function DocumentEditor({ doc, user, navigate, setError, flush }) {
     }
   }, [title, editable])
 
+  const words = editor?.getText().match(/\S+/g)?.length || 0
+
   return <main className="document">
     <div className="document-head">
       <BackLink navigate={navigate} />
       <div className="title-row">
-        <input aria-label="Document title" data-testid="doc-title" readOnly={!editable} value={title}
+        <input aria-label="Document title" data-testid="doc-title" readOnly={!editable || busy} value={title}
           onChange={event => setTitle(event.target.value)} onBlur={editable ? commitTitle : undefined}
           onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} />
         {editable && <span className="save-status" role="status" data-testid="save-status">{status}</span>}
-        {doc.role === 'owner' ? <button className="primary" data-testid="share-button" onClick={() => setShareOpen(true)}>Share</button> :
+        {doc.role === 'owner' ? <button className="primary" data-testid="share-button" disabled={busy} onClick={() => setShareOpen(true)}>Share</button> :
           <span className="badge">Shared by {doc.owner_name}</span>}
+      </div>
+      <div className="actions document-actions">
+        <div className="export-control" onKeyDown={event => {
+          if (event.key === 'Escape' && exportOpen) {
+            setExportOpen(false)
+            event.currentTarget.querySelector('button').focus()
+          }
+        }} onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setExportOpen(false)
+        }}>
+          <button data-testid="export-button" aria-expanded={exportOpen} disabled={busy || !editor}
+            onClick={() => setExportOpen(open => !open)}>Export</button>
+          {exportOpen && <div className="export-options panel">
+            <button data-testid="export-md" onClick={() => download('md')}>Markdown (.md)</button>
+            <button data-testid="export-html" onClick={() => download('html')}>HTML (.html)</button>
+          </div>}
+        </div>
+        <button data-testid="history-button" disabled={busy || !editor}
+          onClick={() => afterSave(() => setHistoryOpen(true))}>History</button>
+        {editable && <label className="button upload">
+          Import file
+          <input data-testid="import-into-doc" aria-label="Import file" type="file"
+            accept=".txt,.md,.docx" disabled={busy || !editor} onChange={importFile} />
+        </label>}
       </div>
       {!editable && <div className="view-banner">View only - shared by {doc.owner_name}</div>}
       {editable && editor && <div className="toolbar" role="group" aria-label="Formatting">
         {controls.map(([id, label, mark, command, attrs]) => <button key={id} data-testid={'toolbar-' + id}
           aria-pressed={mark ? editor.isActive(mark, attrs) : undefined}
-          disabled={!editor.can().chain()[command](attrs).run()}
+          disabled={busy || !editor.can().chain()[command](attrs).run()}
           onMouseDown={event => event.preventDefault()}
           onClick={() => editor.chain().focus()[command](attrs).run()}>{label}</button>)}
       </div>}
     </div>
     <EditorContent editor={editor} data-testid="editor" className="paper" />
+    <footer className="document-footer muted">{words} {words === 1 ? 'word' : 'words'}</footer>
+    {historyOpen && <HistoryPanel path={path + '/versions'} editable={editable} busy={busy}
+      close={() => setHistoryOpen(false)} restore={(versionId, reportError) => afterSave(async () => {
+        applyDocument(await api(path + '/versions/' + versionId + '/restore', 'POST'))
+        setHistoryOpen(false)
+      }, reportError)} />}
     {shareOpen && <ShareDialog docId={doc.id} user={user} shares={shares} setShares={setShares} close={() => setShareOpen(false)} />}
   </main>
+}
+
+function HistoryPanel({ path, editable, busy, close, restore }) {
+  const dialog = useRef(null)
+  const [versions, setVersions] = useState(null)
+  const [selected, setSelected] = useState(null)
+  const [preview, setPreview] = useState(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    dialog.current.showModal()
+    api(path).then(setVersions).catch(err => setError(err.message))
+  }, [path])
+
+  useEffect(() => {
+    if (!selected) return
+    let active = true
+    api(path + '/' + selected.id).then(data => {
+      if (active) setPreview(data)
+    }).catch(err => { if (active) setError(err.message) })
+    return () => { active = false }
+  }, [path, selected])
+
+  return <dialog className="history-panel" ref={dialog} onClose={close} aria-labelledby="history-heading"
+    onCancel={event => { if (busy) event.preventDefault() }}>
+    <div className="dialog-head">
+      <h2 id="history-heading">Version history</h2>
+      <button aria-label="Close history" disabled={busy} onClick={() => dialog.current.close()}>×</button>
+    </div>
+    {error && <p role="alert" className="inline-error">{error}</p>}
+    {!versions && !error && <p className="muted">Loading versions…</p>}
+    {versions?.length === 0 && <p className="muted">No versions yet.</p>}
+    <ul className="version-list">
+      {versions?.map(entry => <li key={entry.id} data-testid="version-item">
+        <div>
+          <time dateTime={entry.created_at}>{new Date(entry.created_at).toLocaleString()}</time>
+          <small>{entry.author_name}</small>
+        </div>
+        <div className="actions">
+          <button aria-pressed={selected?.id === entry.id} disabled={busy} onClick={() => {
+            if (selected?.id === entry.id && !error) return
+            setError('')
+            setSelected({ id: entry.id })
+          }}>Preview</button>
+          {editable && <button data-testid="version-restore" disabled={busy} onClick={() => {
+            setError('')
+            restore(entry.id, setError)
+          }}>Restore</button>}
+        </div>
+      </li>)}
+    </ul>
+    {selected && (preview?.id === selected.id ? <section className="version-preview paper">
+      <h3>{preview.title}</h3>
+      <div dangerouslySetInnerHTML={{ __html: preview.content_html }} />
+    </section> : !error && <p className="muted">Loading preview…</p>)}
+  </dialog>
 }
 
 function ShareDialog({ docId, user, shares, setShares, close }) {

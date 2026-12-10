@@ -4,6 +4,7 @@ import multer from 'multer'
 import { marked } from 'marked'
 import mammoth from 'mammoth'
 import sanitizeHtml from 'sanitize-html'
+import TurndownService from 'turndown'
 import { basename, extname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openDb } from './db.js'
@@ -17,6 +18,7 @@ const upload = multer({
 })
 const cookie = { signed: true, httpOnly: true, sameSite: 'lax' }
 const defaultTitle = 'Untitled document'
+const turndown = new TurndownService({ headingStyle: 'atx' })
 const fail = (res, status, error) => res.status(status).json({ error })
 const clean = html => sanitizeHtml(html, {
   allowedTags: ['p', 'h1', 'h2', 'h3', 'strong', 'b', 'em', 'i', 'u', 'ul', 'ol', 'li', 'br', 'blockquote', 'code', 'pre', 'a'],
@@ -29,7 +31,7 @@ function readTitle(value) {
   return title.length > 0 && title.length <= 200 ? title : null
 }
 
-export function createApp({ dbPath }) {
+export function createApp({ dbPath, versionIntervalMs = 60_000 }) {
   const db = openDb(dbPath)
   const app = express()
   app.locals.db = db
@@ -62,6 +64,48 @@ export function createApp({ dbPath }) {
     UPDATE documents SET title = ?, content_html = ?, updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
     WHERE id = ?
   `)
+  const snapshot = db.prepare(`
+    INSERT INTO document_versions (document_id, title, content_html, created_by, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `)
+  const latestVersion = db.prepare(`
+    SELECT created_at FROM document_versions WHERE document_id = ? ORDER BY id DESC LIMIT 1
+  `)
+  const versions = db.prepare(`
+    SELECT v.id, v.title, v.created_at, v.created_by, u.name AS author_name
+    FROM document_versions v JOIN users u ON u.id = v.created_by
+    WHERE v.document_id = ? ORDER BY v.id DESC LIMIT 50
+  `)
+  const version = db.prepare(`
+    SELECT id, title, content_html FROM document_versions WHERE document_id = ? AND id = ?
+  `)
+
+  function saveSnapshot(doc, userId, now) {
+    snapshot.run(doc.id, doc.title, doc.content_html, userId, new Date(now).toISOString())
+  }
+  function saveDocument(req, title, html) {
+    if (html !== req.doc.content_html) {
+      const latest = latestVersion.get(req.doc.id)
+      const now = Date.now()
+      if (!latest || now - Date.parse(latest.created_at) >= versionIntervalMs) {
+        saveSnapshot(req.doc, req.user.id, now)
+      }
+    }
+    update.run(title, html, req.doc.id)
+  }
+  function writeDoc(handler) {
+    const write = db.transaction(req => {
+      const params = { id: req.params.id, uid: req.user.id }
+      req.doc = accessible.get(params)
+      if (!req.doc) return { status: 404, error: 'Document not found.' }
+      if (req.doc.role === 'viewer') return { status: 403, error: 'Viewers cannot edit documents.' }
+      return handler(req) || { doc: withShares(accessible.get(params)) }
+    })
+    return (req, res) => {
+      const { status, error, doc } = write.immediate(req)
+      return error ? fail(res, status, error) : res.json(doc)
+    }
+  }
 
   function authenticate(req, res, next) {
     const uid = req.signedCookies.uid
@@ -76,6 +120,10 @@ export function createApp({ dbPath }) {
   }
   function ownerOnly(req, res, next) {
     if (req.doc.role !== 'owner') return fail(res, 403, 'Only the owner can do that.')
+    next()
+  }
+  function editorOnly(req, res, next) {
+    if (req.doc.role === 'viewer') return fail(res, 403, 'Viewers cannot edit documents.')
     next()
   }
   function withShares(doc) {
@@ -113,7 +161,7 @@ export function createApp({ dbPath }) {
     if (!title) return fail(res, 400, 'Title must be 1 to 200 characters.')
     insertDoc(res, req.user.id, title, '')
   })
-  docs.post('/import', upload.single('file'), async (req, res) => {
+  async function convertUpload(req, res, next) {
     if (!req.file) return fail(res, 400, 'Choose a file to import.')
     if (req.file.size > maxFileSize) return fail(res, 413, 'Files must be 2 MB or smaller.')
     const filename = basename(req.file.originalname)
@@ -141,23 +189,55 @@ export function createApp({ dbPath }) {
       default:
         return fail(res, 400, 'Unsupported file type. Use .txt, .md, or .docx.')
     }
-    const title = filename.slice(0, -extension.length).trim().slice(0, 200) || defaultTitle
-    insertDoc(res, req.user.id, title, clean(html))
+    req.imported = {
+      title: filename.slice(0, -extension.length).trim().slice(0, 200) || defaultTitle,
+      html: clean(html)
+    }
+    next()
+  }
+  docs.post('/import', upload.single('file'), convertUpload, (req, res) => {
+    insertDoc(res, req.user.id, req.imported.title, req.imported.html)
   })
   docs.get('/:id', loadDoc, (req, res) => res.json(withShares(req.doc)))
-  docs.patch('/:id', loadDoc, (req, res) => {
-    if (req.doc.role === 'viewer') return fail(res, 403, 'Viewers cannot edit documents.')
+  docs.get('/:id/export', loadDoc, (req, res) => {
+    const { format } = req.query
+    if (format !== 'md' && format !== 'html') return fail(res, 400, 'Choose md or html.')
+    const stem = req.doc.title.normalize('NFKD').replace(/\p{Mark}/gu, '')
+      .replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 100).replace(/^-+|-+$/g, '')
+    const filename = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(stem) ? 'doc-' + stem : stem || 'document'
+    res.attachment(filename + '.' + format)
+    if (format === 'md') return res.type('text/markdown').send(turndown.turndown(req.doc.content_html))
+    const title = req.doc.title.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    res.send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title></head><body>${req.doc.content_html}</body></html>`)
+  })
+  docs.get('/:id/versions', loadDoc, (req, res) => {
+    res.json(versions.all(req.doc.id))
+  })
+  docs.get('/:id/versions/:versionId', loadDoc, (req, res) => {
+    const entry = version.get(req.doc.id, req.params.versionId)
+    if (!entry) return fail(res, 404, 'Version not found.')
+    res.json(entry)
+  })
+  docs.post('/:id/versions/:versionId/restore', writeDoc(req => {
+    const entry = version.get(req.doc.id, req.params.versionId)
+    if (!entry) return { status: 404, error: 'Version not found.' }
+    saveSnapshot(req.doc, req.user.id, Date.now())
+    update.run(entry.title, entry.content_html, req.doc.id)
+  }))
+  docs.post('/:id/import', loadDoc, editorOnly, upload.single('file'), convertUpload, writeDoc(req => {
+    if (req.imported.html) saveDocument(req, req.doc.title, req.doc.content_html + req.imported.html)
+  }))
+  docs.patch('/:id', writeDoc(req => {
     const { title, content_html: html } = req.body ?? {}
     const nextTitle = title === undefined ? req.doc.title : readTitle(title)
-    if (!nextTitle) return fail(res, 400, 'Title must be 1 to 200 characters.')
+    if (!nextTitle) return { status: 400, error: 'Title must be 1 to 200 characters.' }
     if (html !== undefined && (typeof html !== 'string' || Buffer.byteLength(html) > 1024 * 1024)) {
-      return fail(res, 400, 'Content must be HTML up to 1 MB.')
+      return { status: 400, error: 'Content must be HTML up to 1 MB.' }
     }
     if (title !== undefined || html !== undefined) {
-      update.run(nextTitle, html === undefined ? req.doc.content_html : clean(html), req.doc.id)
+      saveDocument(req, nextTitle, html === undefined ? req.doc.content_html : clean(html))
     }
-    res.json(withShares(accessible.get({ id: req.doc.id, uid: req.user.id })))
-  })
+  }))
   docs.delete('/:id', loadDoc, ownerOnly, (req, res) => {
     db.prepare('DELETE FROM documents WHERE id = ?').run(req.doc.id)
     res.json({ ok: true })

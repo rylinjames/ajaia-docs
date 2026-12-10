@@ -21,6 +21,16 @@ export function openDb(dbPath) {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (document_id, user_id)
     );
+    CREATE TABLE IF NOT EXISTS document_versions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      content_html TEXT NOT NULL,
+      created_by INTEGER NOT NULL REFERENCES users(id),
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS document_versions_document_id_id
+      ON document_versions (document_id, id DESC);
   `)
   db.transaction(() => {
     const add = db.prepare('INSERT OR IGNORE INTO users (email, name) VALUES (?, ?)')
